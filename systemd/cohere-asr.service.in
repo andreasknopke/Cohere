@@ -1,0 +1,16 @@
+[Unit]
+Description=Cohere Transcribe 2.0 dictation lane (proxy :8000 -> vLLM :8001)
+After=network.target docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=@PREFIX@
+Environment=GPU_UTIL=@GPU_UTIL@
+ExecStart=@PREFIX@/up.sh
+ExecStop=@PREFIX@/down.sh
+TimeoutStartSec=900
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

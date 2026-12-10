@@ -1,0 +1,5 @@
+proxy.log
+*.bak-*
+__pycache__/
+*.pyc
+model/

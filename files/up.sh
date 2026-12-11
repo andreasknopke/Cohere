@@ -25,7 +25,10 @@ for i in $(seq 1 150); do
 done
 
 if ! ss -lptn 'sport = :8000' 2>/dev/null | grep -q LISTEN; then
-    PORT=8000 UPSTREAM=http://127.0.0.1:8001 nohup "$(command -v python3)" "$DIR/proxy.py" > "$DIR/proxy.log" 2>&1 &
+    PORT=8000 UPSTREAM=http://127.0.0.1:8001 \
+    LONG_GATE="${LONG_GATE:-1}" LONG_AUDIO_SEC="${LONG_AUDIO_SEC:-60}" \
+    LONG_PATIENCE="${LONG_PATIENCE:-30}" \
+    nohup "$(command -v python3)" "$DIR/proxy.py" > "$DIR/proxy.log" 2>&1 &
     echo $! > "$DIR/proxy.pid"
     sleep 2
 fi

@@ -12,19 +12,35 @@ Der Body wird gepuffert (CAP_MB, Default 300). Diktat-Audio liegt im
 ein- bis zweistelligen MB-Bereich; 20 parallele Nutzer bleiben damit
 unkritisch. Chunked-Uploads werden abgelehnt.
 
+3. **Prioritaets-Gate fuer Langdiktate.** Diktate ueber LONG_AUDIO_SEC gelten als
+   niederprioer: der Proxy haelt sie zurueck, solange die Engine beschaeftigt ist
+   (vllm:num_requests_running > 0), und laesst sie erst in einer Luecke durch.
+   Der Client merkt nur eine laengere Laufzeit; die Live-Diktate sehen praktisch
+   keine Stoerung mehr. Nach LONG_PATIENCE Sekunden Warten wird trotzdem gesendet.
+
 ENV: UPSTREAM (http://127.0.0.1:8001), PORT (8000), SERVE_NAME (cohere),
-     CAP_MB (300)
+     CAP_MB (300), LONG_GATE (1), LONG_AUDIO_SEC (60), LONG_PATIENCE (30),
+     METRICS_URL (http://127.0.0.1:8001/metrics)
 """
 import http.client
 import os
 import sys
+import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UPSTREAM = urllib.parse.urlparse(os.environ.get("UPSTREAM", "http://127.0.0.1:8001"))
 PORT = int(os.environ.get("PORT", "8000"))
 SERVE_NAME = os.environ.get("SERVE_NAME", "cohere")
 CAP = int(os.environ.get("CAP_MB", "300")) * 1024 * 1024
+
+# Prioritaets-Gate: lange Diktate warten auf eine Luecke im Live-Betrieb.
+LONG_GATE = os.environ.get("LONG_GATE", "1") == "1"
+LONG_AUDIO_SEC = float(os.environ.get("LONG_AUDIO_SEC", "60"))
+LONG_PATIENCE = float(os.environ.get("LONG_PATIENCE", "30"))
+LONG_POLL = float(os.environ.get("LONG_POLL", "0.5"))
+METRICS_URL = os.environ.get("METRICS_URL", "http://127.0.0.1:8001/metrics")
 
 HOST = UPSTREAM.hostname or "127.0.0.1"
 UP_PORT = UPSTREAM.port or 80
@@ -48,6 +64,54 @@ def rewrite_model(body: bytes) -> bytes:
     if body[value_start:value_end] == SERVE_NAME.encode():
         return body
     return body[:value_start] + SERVE_NAME.encode() + body[value_end:]
+
+
+def wav_duration_seconds(body: bytes) -> float | None:
+    """Audiolaenge aus einem WAV-Container lesen (ohne Decoding).
+
+    Nur fuer RIFF/WAVE; andere Formate (mp3, ogg, m4a) liefern None und
+    werden wie Live-Traffic behandelt.
+    """
+    at = body.find(b"WAVE")
+    if at < 0:
+        return None
+    i = at + 4
+    byte_rate = None
+    n = len(body)
+    while i + 8 <= n:
+        cid = body[i:i + 4]
+        size = int.from_bytes(body[i + 4:i + 8], "little")
+        if cid == b"fmt " and size >= 16:
+            byte_rate = int.from_bytes(body[i + 16:i + 20], "little")
+        elif cid == b"data":
+            if byte_rate:
+                return size / byte_rate
+            return None
+        i += 8 + size + (size & 1)
+    return None
+
+
+def engine_running() -> int | None:
+    """Anzahl laufender Requests aus den vLLM-Metriken (None = nicht lesbar)."""
+    try:
+        with urllib.request.urlopen(METRICS_URL, timeout=2) as r:
+            for line in r:
+                if line.startswith(b"vllm:num_requests_running{"):
+                    return int(float(line.split()[-1]))
+    except Exception:
+        return None
+    return None
+
+
+def wait_for_gap() -> float:
+    """Wartet auf eine Luecke im Live-Betrieb; gibt die Wartezeit zurueck."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < LONG_PATIENCE:
+        running = engine_running()
+        if running is None or running == 0:
+            return time.monotonic() - t0
+        time.sleep(LONG_POLL)
+    return time.monotonic() - t0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -78,8 +142,16 @@ class Handler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
 
         ctype = (self.headers.get("Content-Type") or "").lower()
+        gate_wait = 0.0
         if body and "multipart/form-data" in ctype and self.path.split("?")[0].endswith("/audio/transcriptions"):
             body = rewrite_model(body)
+            if LONG_GATE and LONG_AUDIO_SEC > 0:
+                duration = wav_duration_seconds(body)
+                if duration is not None and duration >= LONG_AUDIO_SEC:
+                    gate_wait = wait_for_gap()
+                    if gate_wait >= 1.0:
+                        print(f"gate: {duration:.0f}s Audio nach {gate_wait:.1f}s Wartezeit freigegeben",
+                              file=sys.stderr, flush=True)
 
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         if body or method in ("POST", "PUT", "PATCH"):
@@ -97,6 +169,8 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 self.send_header(k, v)
             self.send_header("Content-Length", str(len(data)))
+            if gate_wait:
+                self.send_header("X-Cohere-Gate-Wait", f"{gate_wait:.1f}")
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):

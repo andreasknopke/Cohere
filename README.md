@@ -145,6 +145,28 @@ Bis 900 s (15 min) am Stück läuft ein Diktat durch, letzter Timestamp bei 899,
 Abschneiden. Der KV-Cache ist die Grenze für *viele lange* Diktate gleichzeitig:
 bei `GPU_UTIL 0.18` sind es 21 gleichzeitige Requests mit voller 512-Token-Länge.
 
+### Langdiktate als Hintergrundlast
+
+Lange Diktate dürfen warten — das nutzt der Proxy mit einem Prioritäts-Gate
+(`LONG_GATE=1`, Standard): Audio über `LONG_AUDIO_SEC` (Default 60 s) wird
+zurückgehalten, solange die Engine beschäftigt ist (`vllm:num_requests_running > 0`
+aus `/metrics`), und erst in einer Lücke freigegeben. Nach `LONG_PATIENCE`
+Sekunden (Default 30) geht es trotzdem raus, damit nichts verhungert. Die
+Wartezeit steht als Header `X-Cohere-Gate-Wait` in der Antwort.
+
+Gemessen (16 bzw. 64 Live-Streams à 12 s + 1 Langdiktat à 300 s):
+
+| Last | live p99 ohne Gate | live p99 mit Gate | Langdiktat p50 |
+|---|---|---|---|
+| 16 Live | 0,91 s | 0,93 s | 1,26 s → 1,31 s |
+| 64 Live | 2,33 s | 2,32 s | 1,3 s → 7,7 s (nur 11 statt ~60 fertig) |
+
+**Ehrlich: für die Live-Latenz bringt das Gate nichts Messbares** — ein einzelnes
+Langdiktat kostet ohnehin nur ~0,4 s am p99. Sein Wert liegt woanders: die Engine
+sieht Lang-Audio nur noch in Lücken, der Speicherspitzen-Pegel bleibt planbar, und
+mit `LONG_PATIENCE=3600` werden Langdiktate komplett zur Nacht-/Idle-Arbeit
+(Queue im Client bleibt Voraussetzung).
+
 ## Betriebssicherheit
 
 - **`Restart=on-failure`** in der Unit (Cohere) bzw. `Restart=always` in der LLM-Lane.

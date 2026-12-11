@@ -203,12 +203,20 @@ class Sampler(threading.Thread):
                 "gpu_temp_max_c": max(tmp) if tmp else None}
 
 
-def run_phase(name, args, asr_c, audio, llm_c=0, seconds=None):
+def run_phase(name, args, asr_c, audio, llm_c=0, seconds=None, groups=None):
+    """groups: Liste von (parallel, audio_sekunden, llm_parallel). Ohne groups
+    laeuft eine einzelne ASR-Gruppe mit asr_c/audio plus optional llm_c."""
     seconds = seconds or args.seconds
-    audio_path = AUDIO_DIR / f"stress-{audio}s.wav"
-    if not audio_path.exists():
-        print(f"!! Audio fehlt: {audio_path}", file=sys.stderr)
-        return None
+    if groups is None:
+        groups = [(asr_c, audio, llm_c)]
+    audio_c = sum(g[0] for g in groups)
+    llm_c = sum(g[2] for g in groups)
+    asr_c = audio_c
+    for _, g_audio, _ in groups:
+        p_ = AUDIO_DIR / f"stress-{g_audio}s.wav"
+        if not p_.exists():
+            print(f"!! Audio fehlt: {p_}", file=sys.stderr)
+            return None
 
     prompt = ""
     if llm_c:
@@ -225,9 +233,11 @@ def run_phase(name, args, asr_c, audio, llm_c=0, seconds=None):
     xid_before = xid_count()
     t_start = time.monotonic()
 
-    def asr_worker():
+    def asr_worker(group_audio):
+        path = AUDIO_DIR / f"stress-{group_audio}s.wav"
         while time.monotonic() < deadline:
-            r = post_asr(args.asr_url, audio_path, args.timeout)
+            r = post_asr(args.asr_url, path, args.timeout)
+            r["audio_s"] = group_audio
             with lock:
                 asr_res.append(r)
 
@@ -238,7 +248,9 @@ def run_phase(name, args, asr_c, audio, llm_c=0, seconds=None):
                 llm_res.append(r)
 
     with ThreadPoolExecutor(max_workers=asr_c + llm_c) as pool:
-        futures = [pool.submit(asr_worker) for _ in range(asr_c)]
+        futures = []
+        for g_c, g_audio, _ in groups:
+            futures += [pool.submit(asr_worker, g_audio) for _ in range(g_c)]
         futures += [pool.submit(llm_worker) for _ in range(llm_c)]
         for f in futures:
             f.result()
@@ -248,7 +260,15 @@ def run_phase(name, args, asr_c, audio, llm_c=0, seconds=None):
 
     ok = [r for r in asr_res if r["ok"]]
     lat = [r["latency"] for r in ok]
-    audio_s = sum(audio for _ in ok)
+    audio_s = sum(r.get("audio_s", audio) for r in ok)
+    by_group = {}
+    for g_c, g_audio, _ in groups:
+        gl = [r["latency"] for r in ok if r.get("audio_s") == g_audio]
+        if gl:
+            by_group[f"{g_audio}s"] = {
+                "ok": len(gl), "p50": round(pct(gl, 50), 2),
+                "p95": round(pct(gl, 95), 2), "p99": round(pct(gl, 99), 2),
+                "max": round(max(gl), 2)}
     stats = {
         "phase": name, "asr_concurrency": asr_c, "llm_concurrency": llm_c,
         "audio_s": audio, "seconds": seconds, "wall_s": round(wall, 1),
@@ -270,6 +290,7 @@ def run_phase(name, args, asr_c, audio, llm_c=0, seconds=None):
         "xid_delta": (None if xid_before is None or xid_count() is None else xid_count() - xid_before),
         "health_asr": health(args.asr_url, 10),
         "health_llm": health(args.llm_url, 10) if llm_c else None,
+        "by_audio": by_group,
         "sys_samples": sampler.samples,
         **{f"sys_{k}": v for k, v in sampler.summary().items()},
     }
@@ -322,8 +343,12 @@ def main():
             if "@" in spec:
                 spec, s = spec.split("@", 1)
                 secs = float(s)
-            c, audio, llmc = (int(x) for x in spec.lower().split("x"))
-            plan.append((f"c{c}-a{audio}s-l{llmc}", c, audio, llmc, secs))
+            groups, labels = [], []
+            for g in spec.lower().split("+"):
+                c, audio, llmc = (int(x) for x in g.split("x"))
+                groups.append((c, audio, llmc))
+                labels.append(f"c{c}x{audio}s" + (f"+llm{llmc}" if llmc else ""))
+            plan.append(("+".join(labels), groups, secs))
     elif args.plan == "quick":
         plan = [("asr-c8", 8, 12, 0), ("asr-c16", 16, 12, 0), ("asr-c32", 32, 12, 0)]
     else:
@@ -345,11 +370,19 @@ def main():
 
     results = []
     for entry in plan:
-        name, c, audio, llmc = entry[:4]
-        secs = entry[4] if len(entry) > 4 else None
-        if args.no_llm:
-            llmc = 0
-        r = run_phase(name, args, c, audio, llmc, secs)
+        if len(entry) == 3:                     # CLI-Phasen: (name, groups, secs)
+            name, groups, secs = entry
+            c, audio, llmc = groups[0]
+            if args.no_llm:
+                groups = [(gc, ga, 0) for gc, ga, _ in groups]
+                llmc = 0
+            r = run_phase(name, args, c, audio, llmc, secs, groups=groups)
+        else:                                   # Standardplan: (name, c, audio, llmc)
+            name, c, audio, llmc = entry[:4]
+            secs = entry[4] if len(entry) > 4 else None
+            if args.no_llm:
+                llmc = 0
+            r = run_phase(name, args, c, audio, llmc, secs)
         if r:
             results.append(r)
             (out / f"{name}.json").write_text(json.dumps(r, indent=2))
@@ -369,7 +402,8 @@ def main():
         print(f"{r['phase']:<16} c={r['asr_concurrency']:<3} audio={r['audio_s']:>3}s "
               f"ok={r['asr_ok_rate']:>5}% p95={str(r['lat_p95']):>6}s p99={str(r['lat_p99']):>6}s "
               f"rps={str(r['asr_rps']):>5} RTF={str(r['asr_audio_rtf']):>6}x "
-              f"mem_min={str(r['sys_mem_avail_gb_min']):>5}GB restarts={r['container_restarts_delta']}")
+              f"mem_min={str(r['sys_mem_avail_gb_min']):>5}GB restarts={r['container_restarts_delta']}"
+              + (f" | {r['by_audio']}" if len(r.get('by_audio') or {}) > 1 else ""))
     print(f"\nDetails: {out}/summary.json")
     return 0
 

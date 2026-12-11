@@ -6,9 +6,14 @@ After=network.target docker.service
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=@PREFIX@
+# Anteil der GESAMTEN Unified Memory. 0.18 statt 0.25: neben einer LLM-Lane
+# bleibt sonst zu wenig Luft fuer Lang-Audio (siehe README, Stresstest).
 Environment=GPU_UTIL=@GPU_UTIL@
+Environment=MAX_SEQS=@MAX_SEQS@
 ExecStart=@PREFIX@/up.sh
 ExecStop=@PREFIX@/down.sh
+Restart=on-failure
+RestartSec=10
 TimeoutStartSec=900
 TimeoutStopSec=120
 

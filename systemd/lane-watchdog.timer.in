@@ -1,0 +1,11 @@
+[Unit]
+Description=Lane-Watchdog alle 60 s
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=60s
+AccuracySec=10s
+Unit=lane-watchdog.service
+
+[Install]
+WantedBy=timers.target

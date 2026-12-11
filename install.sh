@@ -15,7 +15,8 @@ set -euo pipefail
 PREFIX="${PREFIX:-$HOME/cohere-asr}"
 IMAGE="${IMAGE:-vllm/vllm-openai:cohere-asr-v2}"
 MODEL_REPO="${MODEL_REPO:-CohereLabs/cohere-transcribe-2.0-vllm}"
-GPU_UTIL="${GPU_UTIL:-0.25}"
+GPU_UTIL="${GPU_UTIL:-0.18}"
+MAX_SEQS="${MAX_SEQS:-64}"
 DO_START=1
 DO_PANEL=0
 DRY=0
@@ -85,9 +86,23 @@ if [ "$DRY" = "1" ]; then
 else
     mkdir -p "$UNIT_DIR"
     sed -e "s|@PREFIX@|$PREFIX|g" -e "s|@GPU_UTIL@|$GPU_UTIL|g" \
+        -e "s|@MAX_SEQS@|$MAX_SEQS|g" \
         "$SRC/systemd/cohere-asr.service.in" > "$UNIT_FILE"
     systemctl --user daemon-reload
     echo "$UNIT_FILE geschrieben"
+fi
+
+say "Lane-Watchdog"
+WATCHDOG="$HOME/bin/lane-watchdog.sh"
+if [ "$DRY" = "1" ]; then
+    echo "[dry-run] $WATCHDOG + lane-watchdog.service/.timer installieren"
+else
+    mkdir -p "$HOME/bin"
+    install -m 0755 "$SRC/files/lane-watchdog.sh" "$WATCHDOG"
+    sed -e "s|@WATCHDOG@|$WATCHDOG|g" "$SRC/systemd/lane-watchdog.service.in" > "$UNIT_DIR/lane-watchdog.service"
+    sed -e "s|@PREFIX@|$PREFIX|g" "$SRC/systemd/lane-watchdog.timer.in" > "$UNIT_DIR/lane-watchdog.timer"
+    systemctl --user daemon-reload
+    systemctl --user enable --now lane-watchdog.timer
 fi
 
 if ss -lptn 'sport = :8000' 2>/dev/null | grep -q LISTEN; then
@@ -128,6 +143,7 @@ cat <<EOF
 Fertig. Lane: http://127.0.0.1:8000 (Proxy) -> vLLM 127.0.0.1:8001
 
   systemctl --user start|stop|restart cohere-asr
+  systemctl --user status lane-watchdog.timer   # Selbstheilung alle 60 s
   ./smoke-test.sh
   ./files/concurrency-test.py http://127.0.0.1:8000 20
   ./files/stress-test.py --seconds 30        # Lasttest inkl. LLM-Lane

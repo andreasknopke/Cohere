@@ -1,0 +1,13 @@
+[Unit]
+Description=Lane-Watchdog (Diktat :8000, optional LLM :30000)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=@WATCHDOG@
+Environment=UNIT_COHERE=cohere-asr.service
+Environment=URL_COHERE=http://127.0.0.1:8000/v1/models
+Environment=UNIT_LLM=qwen4-infernix.service
+Environment=URL_LLM=http://127.0.0.1:30000/health
+Nice=10
+TimeoutStartSec=120

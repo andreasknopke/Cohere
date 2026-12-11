@@ -41,7 +41,7 @@ und CUDA-Graph-Capture).
 ./install.sh --no-start          # nur installieren
 ./install.sh --panel             # zusätzlich Karte im Spark-Admin-Panel
 PREFIX=/opt/cohere-asr ./install.sh
-GPU_UTIL=0.35 ./install.sh       # Anteil der GESAMT-Unified-Memory (s. Fallstricke)
+GPU_UTIL=0.30 ./install.sh       # Anteil der GESAMT-Unified-Memory (s. Fallstricke)
 ```
 
 | Variable | Default | Bedeutung |
@@ -49,8 +49,12 @@ GPU_UTIL=0.35 ./install.sh       # Anteil der GESAMT-Unified-Memory (s. Fallstri
 | `PREFIX` | `~/cohere-asr` | Installationsverzeichnis |
 | `IMAGE` | `vllm/vllm-openai:cohere-asr-v2` | Docker-Image |
 | `MODEL_REPO` | `CohereLabs/cohere-transcribe-2.0-vllm` | HF-Repo |
-| `GPU_UTIL` | `0.25` | `--gpu-memory-utilization` für vLLM |
-| `MAX_SEQS` | `256` | `--max-num-seqs` |
+| `GPU_UTIL` | `0.18` | `--gpu-memory-utilization` für vLLM (Anteil der *gesamten* Unified Memory) |
+| `MAX_SEQS` | `64` | `--max-num-seqs` |
+
+`MAX_SEQS 64` und `GPU_UTIL 0.18` sind die Produktionswerte: der Durchsatz sättigt bei
+~48 req/s, höhere Werte kosten nur KV-Reservierung. Mit 0.18 bleiben neben einer
+LLM-Lane ~40 GB frei statt ~20 GB.
 
 ## Betrieb
 
@@ -62,6 +66,8 @@ journalctl --user -u cohere-asr -f
 
 ./smoke-test.sh                        # /v1/models + 3 parallele Transkriptionen
 ./files/concurrency-test.py http://127.0.0.1:8000 20   # 20 gleichzeitig
+
+systemctl --user status lane-watchdog.timer   # Selbstheilung (alle 60 s)
 ```
 
 Im **Spark-Admin-Panel** erscheint die Karte als
@@ -110,8 +116,52 @@ Lange Diktate und Mischlast mit einer LLM-Lane auf derselben GPU:
 | 12 s, 32 parallel + LLM 8 | 1,96 s | 15,5 req/s | 185× | 134 tok/s |
 | 12 s, 16 parallel + LLM 8 (Dauerlast) | 1,15 s | 13,1 req/s | 157× | 145 tok/s |
 | 120 s, 16 parallel + LLM 16 | 8,04 s | 1,5 req/s | 180× | 144 tok/s |
+| 12 s × 16 **+ 1 Langdiktat 120 s** | live 0,54 s · lang 1,06 s | 31,1 req/s | 474× | — |
+| 12 s × 16 **+ 1 Langdiktat 300 s** | live 0,52 s · lang 1,26 s | 25,9 req/s | 527× | — |
+| 900 s (15 min) Einzelstream | 1,93 s | — | 467× | — |
 
 Kaltstart ~90–110 s (Modell-Laden ~2 s, Rest Encoder-Profiling und CUDA-Graphs).
+
+### Lange Diktate: eine Engine reicht
+
+Ein Langdiktat neben laufendem Live-Betrieb kostet die Live-Nutzer **0,1 s im Median und
+0,4 s am p99** (16 Live-Streams, 12 s Audio):
+
+| Szenario | live p50 | live p95 | live p99 | Langdiktat |
+|---|---|---|---|---|
+| ohne Langdiktat | 0,42 s | 0,48 s | 0,50 s | — |
+| + 1 × 120 s fortlaufend | 0,54 s | 0,66 s | 0,67 s | 1,06 s |
+| + 1 × 300 s fortlaufend | 0,52 s | 0,90 s | 0,91 s | 1,26 s |
+
+**Eine eigene Engine für Langdiktate lohnt nicht.** Sie würde einen zweiten Satz Gewichte,
+CUDA-Graphs und einen eigenen KV-Block brauchen — bei geteilter Unified Memory genau der
+Speicher, der neben einer LLM-Lane fehlt. `--max-num-seqs 1` nimmt dem Langdiktat außerdem
+das Batching: aktuell läuft es im selben Schritt wie die Live-Requests (300 s Audio in
+1,26 s). Ohne MIG/Partitionierung bekommt ein zweiter Container keine eigenen SMs, nur
+Scheduling-Overhead. Die Warteschlange im Client (ein Langdiktat zur Zeit) ist der richtige
+Ort für die Serialisierung.
+
+Bis 900 s (15 min) am Stück läuft ein Diktat durch, letzter Timestamp bei 899,5 s — kein
+Abschneiden. Der KV-Cache ist die Grenze für *viele lange* Diktate gleichzeitig:
+bei `GPU_UTIL 0.18` sind es 21 gleichzeitige Requests mit voller 512-Token-Länge.
+
+## Betriebssicherheit
+
+- **`Restart=on-failure`** in der Unit (Cohere) bzw. `Restart=always` in der LLM-Lane.
+  Vorher stand die LLM-Lane auf `Restart=no` — nach einem OOM blieb sie tot.
+- **`lane-watchdog.timer`** prüft alle 60 s beide Lanes (`/v1/models` bzw. `/health`)
+  und startet die Unit neu, wenn eine nicht antwortet. Regeln gegen Flapping: erst beim
+  **zweiten** Fehlschlag, maximal 3 Restarts pro Lane und Stunde, keine Eingriffe im
+  Zustand `activating` (Kaltstart dauert ~110 s).
+- Ein toter Proxy bei laufendem Container ist der typische stille Ausfall (die Unit bleibt
+  `active`). Getestet: Proxy `kill -9` → Watchdog erkennt es nach 2 Zyklen, startet die
+  Unit, Lane nach ~2 min wieder gesund.
+
+```bash
+systemctl --user status lane-watchdog.timer
+journalctl --user -u lane-watchdog.service -f
+~/bin/lane-watchdog.sh --dry-run
+```
 
 ## Stresstest
 

@@ -12,6 +12,8 @@ Environment=GPU_UTIL=@GPU_UTIL@
 Environment=LONG_GATE=1
 Environment=LONG_AUDIO_SEC=60
 Environment=LONG_PATIENCE=30
+Environment=RETRY_WINDOW=2
+Environment=HEAL_COOLDOWN=180
 Environment=MAX_SEQS=@MAX_SEQS@
 ExecStart=@PREFIX@/up.sh
 ExecStop=@PREFIX@/down.sh

@@ -9,6 +9,14 @@ MODEL_DIR=${MODEL_DIR:-$DIR/model}
 GPU_UTIL=${GPU_UTIL:-0.25}      # Anteil der GESAMT-Unified-Memory, nicht des freien Rests
 MAX_SEQS=${MAX_SEQS:-256}       # 20 Nutzer gleichzeitig brauchen keine 1024
 
+# Nur ein Start gleichzeitig: Proxy-Heal und systemd-Start koennen sonst
+# parallel laufen und sich per `docker rm -f` gegenseitig den Container entfernen.
+exec 9>"$DIR/.start.lock"
+if ! flock -n 9; then
+    echo "Start laeuft bereits (lock), uebersprungen." >&2
+    exit 0
+fi
+
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "Image fehlt: $IMAGE (docker pull)" >&2
     exit 1
@@ -18,7 +26,14 @@ if [ ! -f "$MODEL_DIR/config.json" ]; then
     exit 1
 fi
 
-docker rm -f "$NAME" >/dev/null 2>&1
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+# Der Daemon gibt den Namen nicht immer sofort frei (rm laeuft asynchron);
+# ohne Warten scheitert `docker run` mit "name already in use".
+for _ in $(seq 1 40); do
+    docker inspect "$NAME" >/dev/null 2>&1 || break
+    sleep 0.25
+done
+
 docker run -d --name "$NAME" --gpus all --ipc host \
     -p 8001:8000 \
     -v "$MODEL_DIR":/model:ro \

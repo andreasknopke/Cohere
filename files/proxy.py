@@ -24,7 +24,10 @@ ENV: UPSTREAM (http://127.0.0.1:8001), PORT (8000), SERVE_NAME (cohere),
 """
 import http.client
 import os
+import shlex
+import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -41,6 +44,14 @@ LONG_AUDIO_SEC = float(os.environ.get("LONG_AUDIO_SEC", "60"))
 LONG_PATIENCE = float(os.environ.get("LONG_PATIENCE", "30"))
 LONG_POLL = float(os.environ.get("LONG_POLL", "0.5"))
 METRICS_URL = os.environ.get("METRICS_URL", "http://127.0.0.1:8001/metrics")
+
+# Ausfallsicherheit: Transcription-Requests werden gepuffert und bei einem
+# Engine-Ausfall erneut gesendet, statt den Client mit 502 abzuweisen.
+RETRY_WINDOW = float(os.environ.get("RETRY_WINDOW", "60"))      # s, gesamt
+HEAL_CMD = os.environ.get("HEAL_CMD", "")                        # z.B. start-container.sh
+HEAL_COOLDOWN = float(os.environ.get("HEAL_COOLDOWN", "180"))   # s zwischen zwei Heal-Versuchen
+_LAST_HEAL = 0.0
+_HEAL_LOCK = threading.Lock()
 
 HOST = UPSTREAM.hostname or "127.0.0.1"
 UP_PORT = UPSTREAM.port or 80
@@ -114,6 +125,31 @@ def wait_for_gap() -> float:
     return time.monotonic() - t0
 
 
+def maybe_heal() -> None:
+    """Startet die Engine neu, wenn sie weg ist (rate-limitiert).
+
+    Der Proxy laeuft dabei weiter und haelt die Request-Bodies, damit der
+    Client nichts merkt. Ein Neustart der Unit waere falsch - der wuerde den
+    Proxy selbst mitbeenden.
+    """
+    global _LAST_HEAL
+    if not HEAL_CMD:
+        return
+    with _HEAL_LOCK:                              # nur ein Heal gleichzeitig
+        now = time.monotonic()
+        if now - _LAST_HEAL < HEAL_COOLDOWN:
+            return
+        _LAST_HEAL = now
+        try:
+            res = subprocess.run(shlex.split(HEAL_CMD), timeout=60, check=False,
+                                 capture_output=True, text=True)
+            out = (res.stdout or "") + (res.stderr or "")
+            print(f"heal: {HEAL_CMD} rc={res.returncode} {out.strip()[:300]}",
+                  file=sys.stderr, flush=True)
+        except Exception as exc:                  # noqa: BLE001
+            print(f"heal fehlgeschlagen: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -157,36 +193,60 @@ class Handler(BaseHTTPRequestHandler):
         if body or method in ("POST", "PUT", "PATCH"):
             headers["Content-Length"] = str(len(body))
 
-        conn = http.client.HTTPConnection(HOST, UP_PORT, timeout=1800)
-        try:
-            conn.request(method, self.path, body=body if (body or method in ("POST", "PUT", "PATCH")) else None,
-                         headers=headers)
-            resp = conn.getresponse()
-            data = resp.read()
-            self.send_response(resp.status)
-            for k, v in resp.getheaders():
-                if k.lower() in HOP:
-                    continue
-                self.send_header(k, v)
-            self.send_header("Content-Length", str(len(data)))
-            if gate_wait:
-                self.send_header("X-Cohere-Gate-Wait", f"{gate_wait:.1f}")
-            self.end_headers()
-            self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as exc:                      # noqa: BLE001 - an den Client melden
+        # Transkriptionen sind idempotent und der Body liegt komplett vor:
+        # bei einem Engine-Ausfall erneut senden, statt den Client zu verlieren.
+        retryable = (method == "POST"
+                     and self.path.split("?")[0].endswith("/audio/transcriptions")
+                     and RETRY_WINDOW > 0)
+        deadline = time.monotonic() + RETRY_WINDOW
+        attempt = 0
+
+        while True:
+            conn = http.client.HTTPConnection(HOST, UP_PORT, timeout=1800)
             try:
-                payload = f'{{"error":{{"message":"proxy: {type(exc).__name__}: {exc}"}}}}'.encode()
-                self.send_response(502)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
+                conn.request(method, self.path, body=body if (body or method in ("POST", "PUT", "PATCH")) else None,
+                             headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                if resp.status >= 500 and retryable and time.monotonic() < deadline:
+                    raise RuntimeError(f"upstream HTTP {resp.status}")
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() in HOP:
+                        continue
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                if gate_wait:
+                    self.send_header("X-Cohere-Gate-Wait", f"{gate_wait:.1f}")
+                if attempt:
+                    self.send_header("X-Cohere-Retries", str(attempt))
                 self.end_headers()
-                self.wfile.write(payload)
-            except Exception:
-                pass
-        finally:
-            conn.close()
+                self.wfile.write(data)
+                return
+            except BrokenPipeError:
+                return                            # Client ist weg, nichts mehr zu tun
+            except Exception as exc:              # noqa: BLE001
+                if retryable and time.monotonic() < deadline:
+                    attempt += 1
+                    print(f"retry {attempt}: {type(exc).__name__}: {str(exc)[:120]} "
+                          f"(noch {deadline - time.monotonic():.0f}s)", file=sys.stderr, flush=True)
+                    maybe_heal()
+                    time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+                    continue
+                try:
+                    payload = (f'{{"error":{{"message":"proxy: Engine nicht erreichbar '
+                               f'({type(exc).__name__}); bitte wiederholen","type":"unavailable"}}}}').encode()
+                    self.send_response(503)
+                    self.send_header("Retry-After", "5")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except Exception:
+                    pass
+                return
+            finally:
+                conn.close()
 
     def do_GET(self):
         self._proxy("GET")

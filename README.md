@@ -185,6 +185,20 @@ journalctl --user -u lane-watchdog.service -f
 ~/bin/lane-watchdog.sh --dry-run
 ```
 
+## Zwei Knoten (Ausfallschutz + Lastverteilung)
+
+Für den Betrieb mit zwei GB10-Knoten liegt unter [`ha/`](ha/README.md) das komplette
+Setup: ConnectX-7-Direktlink, HAProxy mit Health-Check auf `/v1/models` (erkennt
+„Engine antwortet", nicht nur „Port offen") und keepalived-VIP, sodass die Clients
+weiter **eine** Adresse auf Port 8000 ansprechen.
+
+```bash
+# je Knoten, Adressen sind Pflichtargumente (keine Defaults im Repo):
+sudo ./ha/install-ha.sh --role master --self-lan <LAN-A> --peer-lan <LAN-B> \
+     --vip <VIP> --iface <LAN-IFACE>
+./ha/failover-test.sh --vip <VIP> --seconds 120
+```
+
 ## Stresstest
 
 ```bash

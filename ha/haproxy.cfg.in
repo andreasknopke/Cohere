@@ -1,0 +1,42 @@
+# HAProxy fuer die Cohere-Diktat-Lane (Template, wird von install-ha.sh gerendert)
+global
+    log stdout format raw local0
+    maxconn 512
+    # Bindet die VIP auch dann, wenn sie gerade nicht lokal ist (Backup-Knoten).
+    # Voraussetzung: net.ipv4.ip_nonlocal_bind=1 (setzt install-ha.sh).
+
+defaults
+    mode http
+    log global
+    option httplog
+    option dontlognull
+    timeout connect 5s
+    # Diktate duerfen lange laufen; 1800s deckt auch sehr lange Uploads ab.
+    timeout client 1800s
+    timeout server 1800s
+    timeout http-request 60s
+    retries 2
+    option redispatch
+
+frontend asr_front
+    bind @VIP@:8000
+    option forwardfor
+    default_backend asr_nodes
+
+backend asr_nodes
+    balance leastconn
+    # Health-Check auf den Proxy: /v1/models liefert 200 nur, wenn die Engine steht.
+    option httpchk GET /v1/models
+    http-check expect string "cohere"
+    # fall 2 x inter 2s -> toter Knoten nach ~2s raus; rise 2 bringt ihn zurueck.
+    default-server inter 2s fastinter 500ms downinter 3s fall 2 rise 2 maxconn 64
+    server node_a @NODE_A_IP@:8000 check
+    server node_b @NODE_B_IP@:8000 check
+
+listen stats
+    bind 127.0.0.1:8404
+    mode http
+    stats enable
+    stats uri /stats
+    stats refresh 5s
+    stats show-legends

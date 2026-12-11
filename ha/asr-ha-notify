@@ -1,0 +1,7 @@
+#!/bin/bash
+# Wird von keepalived bei Zustandswechseln aufgerufen (notify_master/backup/fault).
+# Schreibt nur ins Journal - bewusst ohne Nebenwirkungen.
+set -u
+STATE="${1:-unknown}"
+echo "asr-ha: VRRP-Zustand -> $STATE ($(hostname -s) $(date -Is))"
+exit 0

@@ -1,0 +1,41 @@
+# keepalived fuer die Cohere-Diktat-Lane (Template, wird von install-ha.sh gerendert)
+global_defs {
+    router_id @ROUTER_ID@
+    script_user root
+    enable_script_security
+    # Nur Unicast zwischen den beiden Knoten - kein Multicast im LAN noetig.
+}
+
+vrrp_script chk_haproxy {
+    script "/usr/bin/systemctl is-active --quiet haproxy"
+    interval 2
+    fall 2
+    rise 2
+    weight -20
+}
+
+vrrp_instance VI_ASR {
+    state @STATE@
+    interface @LAN_IFACE@
+    virtual_router_id 51
+    priority @PRIORITY@
+    advert_int 1
+    # VRRP braucht ein L2-Segment: das 10-GbE-LAN, NICHT den CX-7-Link.
+    unicast_src_ip @SELF_LAN@
+    unicast_peer {
+        @PEER_LAN@
+    }
+    authentication {
+        auth_type PASS
+        auth_pass @VRRP_PASS@
+    }
+    virtual_ipaddress {
+        @VIP@/24 dev @LAN_IFACE@
+    }
+    track_script {
+        chk_haproxy
+    }
+    notify_master "/usr/local/bin/asr-ha-notify master"
+    notify_backup "/usr/local/bin/asr-ha-notify backup"
+    notify_fault  "/usr/local/bin/asr-ha-notify fault"
+}

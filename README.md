@@ -89,12 +89,59 @@ die ihre ASR-Lane hart verdrahtet haben, unverändert weiter.
 
 ## Gemessene Werte (GB10, 121 GB Unified Memory)
 
-| Szenario | Ergebnis |
-|---|---|
-| 1 Datei, 12 s, deutsch (medizinisch) | Text wortgleich, 22 Wort-Timestamps, ~0,17 s |
-| **20 parallel** | **20/20 ok, 1,15 s Wandzeit** (RTF ~209×) |
-| 20 parallel neben der LLM-Lane (:30000) | 20/20 ok, 1,33 s (RTF ~180×) |
-| Kaltstart | ~90–110 s, davon Modell-Laden ~2 s |
+Einzel-Stream und Parallelitaet, 12 s Diktat-Audio, deutsch:
+
+| Parallel | p50 | p95 | p99 | Durchsatz | RTF |
+|---|---|---|---|---|---|
+| 1 | 0,16 s | 0,17 s | 0,18 s | 6,0 req/s | 72× |
+| 8 | 0,28 s | 0,31 s | 0,32 s | 28,0 req/s | 335× |
+| 16 | 0,42 s | 0,48 s | 0,50 s | 37,0 req/s | 444× |
+| 32 | 0,68 s | 0,76 s | 0,78 s | 45,7 req/s | 548× |
+| 64 | 1,30 s | 2,17 s | 2,41 s | 47,9 req/s | 575× |
+| 128 | 2,35 s | 2,49 s | 2,54 s | 53,6 req/s | 643× |
+
+Lange Diktate und Mischlast mit einer LLM-Lane auf derselben GPU:
+
+| Szenario | p50 | Durchsatz | RTF | LLM parallel |
+|---|---|---|---|---|
+| 120 s Audio, 16 parallel | 3,34 s | 4,45 req/s | 534× | — |
+| 300 s Audio, 64 parallel | 40,3 s | 1,36 req/s | 408× | — |
+| 300 s Audio, 96 parallel | 78,4 s | 1,09 req/s | 326× | 90 tok/s |
+| 12 s, 32 parallel + LLM 8 | 1,96 s | 15,5 req/s | 185× | 134 tok/s |
+| 12 s, 16 parallel + LLM 8 (Dauerlast) | 1,15 s | 13,1 req/s | 157× | 145 tok/s |
+| 120 s, 16 parallel + LLM 16 | 8,04 s | 1,5 req/s | 180× | 144 tok/s |
+
+Kaltstart ~90–110 s (Modell-Laden ~2 s, Rest Encoder-Profiling und CUDA-Graphs).
+
+## Stresstest
+
+```bash
+./files/stress-test.py --seconds 30                  # Standardplan, mit LLM-Lane
+./files/stress-test.py --phases "64x300x16@45"       # c x audio x llm[@sekunden]
+./files/stress-test.py --no-llm --plan quick
+```
+
+Pro Phase: Erfolgsquote, Statuscodes, p50/p95/p99, req/s, RTF, LLM-tok/s,
+`MemAvailable` min, GPU-Auslastung/Takt/Temperatur, Container-RestartCount
+und Xid-Zähler. Ergebnisse als JSON unter `stress-<ts>/`.
+
+**Befunde aus dem Lasttest (Dez 2026, GB10 mit LLM-Lane auf :30000):**
+
+- **Accept-Backlog war der Engpass, nicht die GPU.** `socketserver.TCPServer`
+  hat `request_queue_size = 5`. Bei 128 gleichzeitigen Verbindungen antwortete
+  der Kernel mit RST: 84 % Erfolg, 265 × `Connection reset by peer`. Nach dem
+  Fix (`request_queue_size = 512`) 128 gleichzeitig → **100 %**, 53,6 req/s.
+- **Kein Speicherleck.** Nach Dauerlast (2 × 120 s, 3.265 Requests) erholt sich
+  `MemAvailable` wieder auf 19,6 GB. Der Speicher wird nicht dauerhaft belegt.
+- **Aber: Lange Audios sind der Speicher-Hebel.** 64 × 300 s Audio drückten
+  `MemAvailable` auf 0,9 GB (Container seit 19 h up). Frisch gestartet liegt
+  dasselbe Szenario bei 8,2 GB. Für Produktion heißt das: `GPU_UTIL` niedriger
+  setzen (0,15 statt 0,25) oder gleichzeitige Lang-Audios begrenzen.
+- **`pkill -f "<pfad>/proxy.py"` war gefährlich.** Das Muster trifft jeden
+  Prozess, dessen Kommandozeile den Pfad enthält — inklusive der aufrufenden
+  Shell und Panel-Probes; ein `systemctl restart` hat sich damit selbst
+  abgeschossen. `down.sh` beendet jetzt gezielt die PID aus `proxy.pid`
+  (Fallback: Besitzer von `:8000`, geprüft gegen `proxy.py`).
 
 ## Fallstricke
 

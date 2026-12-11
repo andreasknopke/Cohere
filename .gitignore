@@ -3,3 +3,4 @@ proxy.log
 __pycache__/
 *.pyc
 model/
+proxy.pid

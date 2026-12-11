@@ -127,9 +127,20 @@ class Handler(BaseHTTPRequestHandler):
         self._proxy("DELETE")
 
 
+class Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer mit groesserem Accept-Backlog.
+
+    socketserver.TCPServer.request_queue_size ist 5. Bei vielen gleichzeitigen
+    Verbindungen (Stresstest: 128) laeuft der Backlog ueber und der Kernel
+    beantwortet neue Verbindungen mit RST -> "Connection reset by peer".
+    """
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 512
+
+
 if __name__ == "__main__":
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    srv.daemon_threads = True
+    srv = Server(("0.0.0.0", PORT), Handler)
     print(f"cohere-asr proxy on 0.0.0.0:{PORT} -> {HOST}:{UP_PORT} | serve-name={SERVE_NAME} | cap={CAP // (1024 * 1024)} MB", flush=True)
     try:
         srv.serve_forever()

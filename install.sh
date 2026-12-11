@@ -54,7 +54,7 @@ SRC="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 
 say "Dateien nach $PREFIX"
 [ "$DRY" = "1" ] || mkdir -p "$PREFIX"
-for f in proxy.py up.sh down.sh start-container.sh panel-start.sh concurrency-test.py; do
+for f in proxy.py up.sh down.sh start-container.sh panel-start.sh concurrency-test.py stress-test.py; do
     run install -m 0755 "$SRC/files/$f" "$PREFIX/$f"
 done
 
@@ -130,6 +130,7 @@ Fertig. Lane: http://127.0.0.1:8000 (Proxy) -> vLLM 127.0.0.1:8001
   systemctl --user start|stop|restart cohere-asr
   ./smoke-test.sh
   ./files/concurrency-test.py http://127.0.0.1:8000 20
+  ./files/stress-test.py --seconds 30        # Lasttest inkl. LLM-Lane
 
   Transkription mit Wort-Timestamps:
   curl -s localhost:8000/v1/audio/transcriptions \\
